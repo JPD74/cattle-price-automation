@@ -12,8 +12,43 @@ router = APIRouter(prefix="/api/intelligence", tags=["intelligence"])
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
+# Default entry weight for cattle when computing margins.
+# Override per-request via ?buy_weight_kg= or per-farm via farm_profiles.default_buy_weight_kg.
+DEFAULT_BUY_WEIGHT_KG = 300.0
+
+
 def get_conn():
     return psycopg.connect(DATABASE_URL, sslmode="disable")
+
+
+def resolve_buy_weight_kg(cur, country, param_weight=None):
+    """
+    Return buy_weight_kg using priority:
+    1. Query param (if provided and > 0)
+    2. Farm profile default (if column exists and has a value)
+    3. Module-level DEFAULT_BUY_WEIGHT_KG
+    """
+    if param_weight is not None and param_weight > 0:
+        return float(param_weight)
+
+    try:
+        cur.execute("""
+            SELECT default_buy_weight_kg FROM farm_profiles
+            WHERE country = %s AND default_buy_weight_kg IS NOT NULL
+            ORDER BY updated_at DESC NULLS LAST
+            LIMIT 1
+        """, (country.upper(),))
+        row = cur.fetchone()
+        if row and row[0]:
+            return float(row[0])
+    except Exception:
+        # Rollback so the failed query doesn't abort the outer transaction
+        try:
+            cur.connection.rollback()
+        except Exception:
+            pass
+
+    return DEFAULT_BUY_WEIGHT_KG
 
 
 @router.get("/canonical-classes")
@@ -161,10 +196,12 @@ def price_spread(
 def stage_trade_margin(
     country: str = Query(..., description="Country code (AU, BR, AR, etc)"),
     trade: Optional[str] = Query(None, description="Trade name filter"),
+    buy_weight_kg: Optional[float] = Query(None, ge=50, le=1000, description="Override entry weight (kg). Falls back to farm profile or 300 kg default."),
 ):
     """Calculate current stage-trade margins using latest prices."""
     conn = get_conn()
     cur = conn.cursor()
+    buy_weight = resolve_buy_weight_kg(cur, country, buy_weight_kg)
     cond = "WHERE st.country = %s"
     params = [country.upper()]
     if trade:
@@ -209,7 +246,6 @@ def stage_trade_margin(
         if buy_row and sell_row and gain:
             buy_price = float(buy_row[0])
             sell_price = float(sell_row[0])
-            buy_weight = 300  # approximate entry weight
             sell_weight = buy_weight + float(gain)
             buy_cost = buy_price * buy_weight
             sell_revenue = sell_price * sell_weight
@@ -220,6 +256,8 @@ def stage_trade_margin(
                 "buy_class": buy_cls, "sell_class": sell_cls,
                 "buy_price_usd_kg": round(buy_price, 4),
                 "sell_price_usd_kg": round(sell_price, 4),
+                "buy_weight_kg": round(buy_weight, 1),
+                "sell_weight_kg": round(sell_weight, 1),
                 "buy_cost_usd": round(buy_cost, 2),
                 "sell_revenue_usd": round(sell_revenue, 2),
                 "gross_margin_usd": round(gross_margin, 2),
@@ -436,10 +474,12 @@ def signal_history(
 def net_margin(
     country: str = Query(..., description="Country code"),
     trade: Optional[str] = Query(None, description="Trade name filter"),
+    buy_weight_kg: Optional[float] = Query(None, ge=50, le=1000, description="Override entry weight (kg). Falls back to farm profile or 300 kg default."),
 ):
     """Calculate net margin including cost benchmarks."""
     conn = get_conn()
     cur = conn.cursor()
+    buy_weight = resolve_buy_weight_kg(cur, country, buy_weight_kg)
     cond = "WHERE st.country = %s"
     params = [country.upper()]
     if trade:
@@ -489,7 +529,6 @@ def net_margin(
             continue
         buy_price = float(buy_row[0])
         sell_price = float(sell_row[0])
-        buy_weight = 300.0
         sell_weight = buy_weight + gain
         buy_cost = buy_price * buy_weight
         sell_revenue = sell_price * sell_weight
@@ -510,6 +549,8 @@ def net_margin(
             "buy_class": buy_cls, "sell_class": sell_cls,
             "buy_price_usd_kg": round(buy_price, 4),
             "sell_price_usd_kg": round(sell_price, 4),
+            "buy_weight_kg": round(buy_weight, 1),
+            "sell_weight_kg": round(sell_weight, 1),
             "buy_cost_usd": round(buy_cost, 2),
             "sell_revenue_usd": round(sell_revenue, 2),
             "gross_margin_usd": round(gross_margin, 2),

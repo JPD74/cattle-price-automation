@@ -454,10 +454,107 @@ def benchmark_prices():
     return results
 
 
+# ============================================================
+# Phase 1A API additions
+# ============================================================
 
-@app.get("/run-backfill")
-def run_backfill():
-    """Trigger historical price backfill."""
-    import subprocess
-    result = subprocess.run(["python", "backfill_historical.py"], capture_output=True, text=True)
-    return {"stdout": result.stdout, "stderr": result.stderr, "returncode": result.returncode}
+@app.get("/api/v1/prices/latest")
+def get_latest_prices_v1(
+    country: Optional[str] = Query(None, description="Filter by country code"),
+):
+    """Alias for /prices/latest — returns the most recent price per country/class."""
+    conn = get_conn()
+    cur = conn.cursor()
+    cond = "WHERE weight_category IS NOT NULL"
+    params = []
+    if country:
+        cond += " AND country = %s"
+        params.append(country.upper())
+    cur.execute(f"""
+        SELECT DISTINCT ON (country, region, livestock_class)
+               id, timestamp, country, region, livestock_class, weight_category,
+               price_per_kg_local, price_per_kg_usd, local_currency, data_source
+        FROM cattle_prices {cond}
+        ORDER BY country, region, livestock_class, timestamp DESC
+    """, params)
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return [
+        {"id": r[0], "date": str(r[1].date()) if r[1] else None, "country": r[2],
+         "region": r[3], "livestock_class": r[4], "weight_category": r[5],
+         "price_per_kg_local": float(r[6]), "price_per_kg_usd": float(r[7]),
+         "local_currency": r[8], "data_source": r[9]}
+        for r in rows
+    ]
+
+
+@app.get("/api/v1/data-status")
+def data_status(
+    country: str = Query(..., description="Country code to check"),
+):
+    """Return data freshness and coverage status for a given country."""
+    conn = get_conn()
+    cur = conn.cursor()
+
+    # Latest record
+    cur.execute("""
+        SELECT MAX(timestamp)::date, COUNT(*),
+               COUNT(DISTINCT livestock_class),
+               COUNT(DISTINCT region),
+               COUNT(DISTINCT data_source)
+        FROM cattle_prices
+        WHERE country = %s
+    """, (country.upper(),))
+    latest_date, total_records, classes, regions, sources = cur.fetchone()
+
+    # Records in last 7 days
+    cur.execute("""
+        SELECT COUNT(*) FROM cattle_prices
+        WHERE country = %s AND timestamp >= CURRENT_DATE - INTERVAL '7 days'
+    """, (country.upper(),))
+    last_7 = cur.fetchone()[0]
+
+    # Records in last 30 days
+    cur.execute("""
+        SELECT COUNT(*) FROM cattle_prices
+        WHERE country = %s AND timestamp >= CURRENT_DATE - INTERVAL '30 days'
+    """, (country.upper(),))
+    last_30 = cur.fetchone()[0]
+
+    # Per-class latest dates
+    cur.execute("""
+        SELECT livestock_class, MAX(timestamp)::date, COUNT(*)
+        FROM cattle_prices
+        WHERE country = %s
+        GROUP BY livestock_class
+        ORDER BY livestock_class
+    """, (country.upper(),))
+    class_status = [
+        {"class": r[0], "latest_date": str(r[1]), "records": r[2]}
+        for r in cur.fetchall()
+    ]
+
+    cur.close()
+    conn.close()
+
+    # Determine freshness
+    is_fresh = False
+    if latest_date:
+        days_since = (date.today() - latest_date).days
+        is_fresh = days_since <= 2
+
+    return {
+        "country": country.upper(),
+        "latest_record_date": str(latest_date) if latest_date else None,
+        "days_since_update": (date.today() - latest_date).days if latest_date else None,
+        "is_fresh": is_fresh,
+        "total_records": total_records,
+        "records_last_7_days": last_7,
+        "records_last_30_days": last_30,
+        "distinct_classes": classes,
+        "distinct_regions": regions,
+        "distinct_sources": sources,
+        "class_breakdown": class_status,
+    }
+
