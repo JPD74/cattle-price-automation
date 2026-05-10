@@ -211,3 +211,6 @@ __marimo__/
 
 # Git worktrees
 .worktrees/
+
+# Generated cookie jars (curl/requests)
+cookies.txt
