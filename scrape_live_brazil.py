@@ -1,135 +1,128 @@
 #!/usr/bin/env python3
 """
-Live Brazil cattle price scraper - CEPEA/ESALQ Fed Cattle Index
-Scrapes the CEPEA indicator page for daily fed cattle prices.
-Price is per arroba (15 kg) converted to per kg.
-Source: cepea.org.br/en/indicator/cattle.aspx
+Live Brazil cattle price scraper - CEPEA/ESALQ
+Scrapes the Brazilian (Portuguese) CEPEA indicator pages.
+Extracts both BRL and USD prices per arroba (15 kg) from the same table.
+Sources: cepea.org.br/br/indicador/boi-gordo.aspx (Fed Cattle)
+         cepea.org.br/br/indicador/bezerro.aspx    (Calf)
 """
 import os
 import re
-import time
 import psycopg
 import requests
-from datetime import datetime, date
+from datetime import datetime
 from bs4 import BeautifulSoup
 
-def get_fx_rate():
-    """Get BRL to USD exchange rate"""
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
+
+ARROBA_KG = 15.0
+
+
+def parse_brazilian_number(text):
+    """Parse Brazilian number format: '3.420,24' -> 3420.24"""
+    text = text.strip().replace("R$", "").replace("US$", "").replace("$", "")
+    # Remove thousand separator (.) then replace decimal separator (,) with .
+    text = text.replace(".", "").replace(",", ".")
     try:
-        r = requests.get("https://open.er-api.com/v6/latest/BRL", timeout=15)
-        data = r.json()
-        return data["rates"]["USD"]
-    except Exception as e:
-        print(f"FX rate error: {e}")
+        return float(text)
+    except ValueError:
         return None
 
-def scrape_cepea_cattle():
-    """Scrape CEPEA cattle indicator page with enhanced headers"""
+
+def scrape_indicator(slug, class_name, weight_category):
+    """
+    Scrape a single CEPEA indicator page.
+    slug: e.g. 'boi-gordo' or 'bezerro'
+    class_name: e.g. 'Boi Gordo (Fed Cattle)' or 'Bezerro (Calf)'
+    Returns list of record dicts.
+    """
     urls = [
-        "https://cepea.org.br/en/indicator/cattle.aspx",
-        "https://www.cepea.esalq.usp.br/en/indicator/cattle.aspx",
+        f"https://cepea.org.br/br/indicador/{slug}.aspx",
     ]
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.5",
-        "Accept-Encoding": "gzip, deflate, br",
-        "Connection": "keep-alive",
-        "Upgrade-Insecure-Requests": "1",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Sec-Fetch-User": "?1",
-        "Cache-Control": "max-age=0",
-    }
 
     r = None
     for url in urls:
         try:
-            session = requests.Session()
-            # First do a GET to the main page to get cookies
-            session.get("https://cepea.org.br/en/", headers=headers, timeout=15)
-            time.sleep(1)
-            r = session.get(url, headers=headers, timeout=30)
+            r = requests.get(url, headers=HEADERS, timeout=30)
             if r.status_code == 200:
-                print(f"  Successfully fetched from {url}")
+                print(f"  Fetched {slug}: {url}")
                 break
             else:
-                print(f"  {url} returned status {r.status_code}")
+                print(f"  {url} status {r.status_code}")
                 r = None
         except Exception as e:
-            print(f"  Failed to fetch {url}: {e}")
+            print(f"  {url} failed: {e}")
             r = None
 
     if not r or r.status_code != 200:
-        print(f"Failed to fetch CEPEA page from any URL")
+        print(f"  Failed to fetch {slug}")
         return []
 
     soup = BeautifulSoup(r.text, "html.parser")
-    records = []
 
-    # Find the price table
+    # Find the spot price table
     table = soup.find("table", {"id": "imagenet-indicador1"})
     if not table:
-        tables = soup.find_all("table")
-        for t in tables:
-            text = t.get_text()
-            if "PRICE" in text.upper() and "DAILY" in text.upper():
-                table = t
-                break
-
-    if not table:
-        # Try finding any table with price data
+        # Fallback: any table with Valor R$ or Valor US$
         for t in soup.find_all("table"):
-            if "US$" in t.get_text() or "R$" in t.get_text():
+            txt = t.get_text()
+            if "Valor R$" in txt or "Valor US$" in txt:
                 table = t
                 break
 
     if not table:
-        print("  No price table found on CEPEA page")
-        print(f"  Page title: {soup.title.string if soup.title else 'N/A'}")
-        print(f"  Page length: {len(r.text)} chars")
+        print(f"  No price table found for {slug}")
         return []
 
     rows = table.find_all("tr")
-    print(f"  Found {len(rows)} table rows")
+    records = []
 
     for row in rows[1:]:  # Skip header
         cells = row.find_all("td")
-        if len(cells) >= 3:
+        if len(cells) >= 5:
             try:
                 date_text = cells[0].get_text(strip=True)
-                price_text = cells[1].get_text(strip=True)
+                brl_text = cells[1].get_text(strip=True)
+                usd_text = cells[4].get_text(strip=True)
 
-                # Parse date (format: MM/DD/YYYY)
+                # Parse date DD/MM/YYYY
                 try:
-                    price_date = datetime.strptime(date_text, "%m/%d/%Y").strftime("%Y-%m-%d")
-                except:
-                    try:
-                        price_date = datetime.strptime(date_text, "%d/%m/%Y").strftime("%Y-%m-%d")
-                    except:
-                        continue
+                    price_date = datetime.strptime(date_text, "%d/%m/%Y").strftime("%Y-%m-%d")
+                except ValueError:
+                    continue
 
-                # Parse price (USD per arroba)
-                price_usd = float(price_text.replace(",", "").replace("$", "").strip())
+                brl_arroba = parse_brazilian_number(brl_text)
+                usd_arroba = parse_brazilian_number(usd_text)
 
-                # Convert from per arroba (15kg) to per kg
-                price_per_kg_usd = round(price_usd / 15.0, 4)
+                if brl_arroba is None or usd_arroba is None:
+                    continue
+
+                # Convert arroba to per kg
+                brl_kg = round(brl_arroba / ARROBA_KG, 4)
+                usd_kg = round(usd_arroba / ARROBA_KG, 4)
 
                 records.append({
                     "date": price_date,
-                    "price_usd_per_arroba": price_usd,
-                    "price_usd_per_kg": price_per_kg_usd,
+                    "class_name": class_name,
+                    "weight_category": weight_category,
+                    "brl_per_arroba": brl_arroba,
+                    "usd_per_arroba": usd_arroba,
+                    "brl_per_kg": brl_kg,
+                    "usd_per_kg": usd_kg,
                 })
-            except (ValueError, IndexError) as e:
+            except (ValueError, IndexError):
                 continue
 
-    print(f"  Scraped {len(records)} price records from CEPEA")
+    print(f"  Scraped {len(records)} rows for {slug}")
     return records
+
 
 def upload_to_database(records):
     if not records:
-        print("No records scraped - CEPEA may be blocked or page structure changed")
+        print("No records to upload")
         return
 
     db_url = os.environ.get("DATABASE_URL")
@@ -137,50 +130,42 @@ def upload_to_database(records):
         print("ERROR: DATABASE_URL not set")
         return
 
-    brl_to_usd = get_fx_rate()
-    if not brl_to_usd:
-        brl_to_usd = 0.19  # fallback
-
     try:
         conn = psycopg.connect(db_url, sslmode="disable")
         cur = conn.cursor()
         uploaded = 0
         skipped = 0
 
-        # Use latest record only
-        latest = records[0]
+        # Only upload the latest record per class
+        # records are already ordered by date desc from the table
+        latest_by_class = {}
+        for r in records:
+            cls = r["class_name"]
+            if cls not in latest_by_class:
+                latest_by_class[cls] = r
 
-        # CEPEA gives us USD price per arroba from Sao Paulo
-        price_usd_kg = latest["price_usd_per_kg"]
-        price_brl_kg = round(price_usd_kg / brl_to_usd, 2) if brl_to_usd > 0 else 0
+        for livestock_class, rec in latest_by_class.items():
+            region = "Sao Paulo"  # CEPEA indicators are São Paulo state
 
-        regions = ["Sao Paulo"]
-        classes = ["Boi Gordo (Fed Cattle)"]
-
-        for region in regions:
-            for livestock_class in classes:
-                cur.execute("""
-                    SELECT 1 FROM cattle_prices
-                    WHERE country = 'BR' AND livestock_class = %s
-                    AND timestamp::date = %s::date
-                    AND data_source = 'CEPEA/ESALQ'
-                """, (livestock_class, latest["date"]))
-
-                if cur.fetchone():
-                    skipped += 1
-                    continue
-
+            try:
                 cur.execute("""
                     INSERT INTO cattle_prices
                     (country, region, livestock_class, weight_category,
                      price_per_kg_local, price_per_kg_usd, local_currency,
                      data_source, timestamp)
-                    VALUES ('BR', %s, %s, '450-550kg', %s, %s, 'BRL',
+                    VALUES ('BR', %s, %s, %s, %s, %s, 'BRL',
                             'CEPEA/ESALQ', %s)
-                """, (region, livestock_class, price_brl_kg,
-                       price_usd_kg, latest["date"]))
-                uploaded += 1
-                print(f"  {livestock_class} ({region}): BRL {price_brl_kg}/kg = USD {price_usd_kg}/kg")
+                    ON CONFLICT DO NOTHING
+                """, (region, livestock_class, rec["weight_category"],
+                      rec["brl_per_kg"], rec["usd_per_kg"], rec["date"]))
+
+                if cur.rowcount > 0:
+                    uploaded += 1
+                    print(f"  {livestock_class} ({region}): BRL {rec['brl_per_kg']}/kg = USD {rec['usd_per_kg']}/kg")
+                else:
+                    skipped += 1
+            except Exception as e:
+                print(f"  DB error for {livestock_class}: {e}")
 
         conn.commit()
         print(f"BR LIVE: {uploaded} uploaded, {skipped} skipped")
@@ -189,10 +174,19 @@ def upload_to_database(records):
     except Exception as e:
         print(f"ERROR: {e}")
 
+
 if __name__ == "__main__":
     print("=" * 50)
-    print("BRAZIL LIVE SCRAPER - CEPEA/ESALQ Fed Cattle Index")
+    print("BRAZIL LIVE SCRAPER - CEPEA/ESALQ")
+    print("Source: cepea.org.br/br/indicador/")
     print("=" * 50)
 
-    records = scrape_cepea_cattle()
-    upload_to_database(records)
+    all_records = []
+
+    # Boi Gordo (Fed Cattle)
+    all_records += scrape_indicator("boi-gordo", "Boi Gordo (Fed Cattle)", "450-550kg")
+
+    # Bezerro (Calf)
+    all_records += scrape_indicator("bezerro", "Bezerro (Calf)", "200-280kg")
+
+    upload_to_database(all_records)

@@ -11,6 +11,7 @@ import requests
 import psycopg
 from datetime import datetime, date
 from bs4 import BeautifulSoup
+from fx_rates import get_usd_rates
 
 CATEGORY_MAP = {
     "NOVILLOS": ("Novillo", "400-500kg"),
@@ -23,23 +24,15 @@ CATEGORY_MAP = {
     "MEJ": ("MEJ", "Mixed"),
 }
 
-def get_fx_rate():
-    try:
-        r = requests.get("https://api.exchangerate-api.com/v4/latest/USD", timeout=15)
-        rate = r.json()["rates"]["ARS"]
-        usd_per_ars = 1.0 / rate
-        print(f"ARS -> USD rate: {usd_per_ars:.6f}")
-        return usd_per_ars
-    except Exception as e:
-        print(f"FX rate error: {e}")
-        return None
-
 def scrape_mag_homepage():
     print("=== Argentina Live Cattle Price Scraper ===")
     today = date.today()
     print(f"Date: {today}")
 
-    fx = get_fx_rate()
+    rates = get_usd_rates()
+    ars_per_usd = rates.get("ARS", 1070.0)
+    fx = 1.0 / ars_per_usd if ars_per_usd > 0 else None
+    print(f"ARS -> USD rate: {fx:.6f}" if fx else "Using fallback ARS rate")
     if not fx:
         print("ERROR: Could not get FX rate. Aborting.")
         return []
@@ -158,29 +151,20 @@ def upload_to_database(prices):
 
     for p in prices:
         try:
-            # Check if already exists
-            cur.execute("""
-                SELECT 1 FROM cattle_prices
-                WHERE country = 'AR'
-                AND livestock_class = %s
-                AND timestamp = %s
-                AND data_source = 'MAG_LIVE'
-            """, (p["livestock_class"], p["timestamp"]))
-
-            if cur.fetchone():
-                skipped += 1
-                continue
-
             cur.execute("""
                 INSERT INTO cattle_prices (country, region, livestock_class, weight_category,
                     price_per_kg_local, price_per_kg_usd, local_currency, data_source, timestamp)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
             """, (
                 p["country"], p["region"], p["livestock_class"], p["weight_category"],
                 p["price_per_kg_local"], p["price_per_kg_usd"], p["local_currency"],
                 p["data_source"], p["timestamp"]
             ))
-            inserted += 1
+            if cur.rowcount > 0:
+                inserted += 1
+            else:
+                skipped += 1
         except Exception as e:
             print(f"DB error for {p['livestock_class']}: {e}")
             conn.rollback()
