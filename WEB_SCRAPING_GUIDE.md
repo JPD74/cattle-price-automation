@@ -14,94 +14,70 @@ This guide provides complete code implementations for scraping cattle price data
 
 ## 1. Brazil - CEPEA Cattle Prices
 
+> **See also**: `BRAZIL_CEPEA_GUIDE.md` for the authoritative, production-ready reference.
+
 ### Data Source
-**Website**: https://www.cepea.esalq.usp.br/en/indicator/beef-cattle.aspx
-**Frequency**: Daily updates
-**Data**: Fed cattle prices by state (BRL per arroba)
+**Website**: `https://cepea.org.br/br/indicador/boi-gordo.aspx` (Portuguese, canonical)  
+**Also**: `https://cepea.org.br/br/indicador/bezerro.aspx` (Calf)  
+**Frequency**: Daily updates  
+**Data**: Spot prices in both **BRL and USD per arroba** (São Paulo state)
 
-### Implementation
+**Important**: The bare domain `cepea.org.br` must be used. The `www.` subdomain returns HTTP 403 / Cloudflare challenge.
 
-```python
-import requests
-from bs4 import BeautifulSoup
-import re
-from datetime import datetime
+### Table Structure
 
-def scrape_cepea_brazil():
-    """
-    Scrape cattle prices from CEPEA Brazil
-    Returns: List of price dictionaries
-    """
-    url = "https://www.cepea.esalq.usp.br/en/indicator/beef-cattle.aspx"
-    
-    try:
-        response = requests.get(url, timeout=30)
-        soup = BeautifulSoup(response.content, 'lxml')
-        
-        prices = []
-        
-        # Find price table (adjust selectors based on actual HTML)
-        table = soup.find('table', class_='indicador-tabela')  # Example selector
-        
-        if table:
-            rows = table.find_all('tr')[1:]  # Skip header
-            
-            for row in rows:
-                cols = row.find_all('td')
-                if len(cols) >= 3:
-                    region = cols[0].text.strip()
-                    price_text = cols[1].text.strip()
-                    
-                    # Extract numeric price
-                    price_match = re.search(r'[\d,.]+', price_text)
-                    if price_match:
-                        price_brl = float(price_match.group().replace(',', '.'))
-                        
-                        # Convert arroba to kg (1 arroba = 15kg)
-                        price_per_kg_brl = price_brl / 15
-                        
-                        prices.append({
-                            'country': 'BR',
-                            'region': region,
-                            'livestock_class': 'Fed Cattle',
-                            'price_per_kg_local': price_per_kg_brl,
-                            'local_currency': 'BRL',
-                            'data_source': 'CEPEA/ESALQ'
-                        })
-        
-        return prices
-        
-    except Exception as e:
-        print(f"Error scraping CEPEA Brazil: {e}")
-        return []
+Target table ID: `#imagenet-indicador1`. Fallback: any table containing `Valor R$` or `Valor US$`.
+
+| Column | Content | Format |
+|---|---|---|
+| 0 | Date | `DD/MM/YYYY` |
+| 1 | `Valor R$*` | BRL per arroba — Brazilian number format |
+| 4 | `Valor US$*` | USD per arroba — Brazilian number format |
+
+Both currencies are extracted **directly** from the page. No FX conversion is needed for the USD value.
+
+### Number Formatting
+
+Brazil uses `.` as thousands separator and `,` as decimal separator.
+
+| Raw text | Parsed value |
+|---|---|
+| `3.420,24` | `3420.24` |
+| `347,25` | `347.25` |
+
+Parsing rule: strip currency symbols → remove `.` → replace `,` with `.` → `float()`.
+
+### Unit Conversion
+
+**1 arroba = 15 kg**
+
+```
+price_per_kg = price_per_arroba / 15
 ```
 
-### Usage in main.py:
-```python
-from scrapers import scrape_cepea_brazil
+**Example**:
+- BRL: R$ 347.25/arroba → **R$ 23.15/kg**
+- USD: $67.24/arroba → **$4.48/kg**
 
-# In your collection function:
-prices = scrape_cepea_brazil()
-for price_data in prices:
-    # Get exchange rate
-    brl_to_usd = get_exchange_rate('BRL')
-    
-    # Insert into database
-    cur.execute("""
-        INSERT INTO cattle_prices 
-        (country, region, livestock_class, price_per_kg_local, 
-         price_per_kg_usd, local_currency, data_source)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-    """, (
-        price_data['country'],
-        price_data['region'],
-        price_data['livestock_class'],
-        price_data['price_per_kg_local'],
-        price_data['price_per_kg_local'] * brl_to_usd,
-        price_data['local_currency'],
-        price_data['data_source']
-    ))
+### Scraping Configuration
+
+Minimal headers only. Do **not** include `Sec-Fetch-*`, `Accept-Encoding: br`, or cookie pre-fetch — these trigger Cloudflare.
+
+```python
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 ...",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
 ```
+
+### Available Indicators
+
+| Indicator | URL Slug | Status |
+|---|---|---|
+| Boi Gordo (Fed Cattle) | `boi-gordo` | Active — 15 daily rows |
+| Bezerro (Calf) | `bezerro` | Active — 15 daily rows |
+| Vaca Gorda | `vaca-gorda` | Empty template — **not scrapable** |
+| Novilho | `novilho` | Empty template — **not scrapable** |
 
 ---
 
