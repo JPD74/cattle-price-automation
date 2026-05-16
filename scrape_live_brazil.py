@@ -19,6 +19,7 @@ HEADERS = {
 }
 
 ARROBA_KG = 15.0
+NELORE_CALF_KG = 220.0
 
 
 def parse_brazilian_number(text):
@@ -32,7 +33,7 @@ def parse_brazilian_number(text):
         return None
 
 
-def scrape_indicator(slug, class_name, weight_category):
+def scrape_indicator(slug, class_name, weight_category, divisor=ARROBA_KG, pricing_unit="per_kg"):
     """
     Scrape a single CEPEA indicator page.
     slug: e.g. 'boi-gordo' or 'bezerro'
@@ -100,9 +101,8 @@ def scrape_indicator(slug, class_name, weight_category):
                 if brl_arroba is None or usd_arroba is None:
                     continue
 
-                # Convert arroba to per kg
-                brl_kg = round(brl_arroba / ARROBA_KG, 4)
-                usd_kg = round(usd_arroba / ARROBA_KG, 4)
+                brl_kg = round(brl_arroba / divisor, 4)
+                usd_kg = round(usd_arroba / divisor, 4)
 
                 records.append({
                     "date": price_date,
@@ -112,6 +112,7 @@ def scrape_indicator(slug, class_name, weight_category):
                     "usd_per_arroba": usd_arroba,
                     "brl_per_kg": brl_kg,
                     "usd_per_kg": usd_kg,
+                    "pricing_unit": pricing_unit,
                 })
             except (ValueError, IndexError):
                 continue
@@ -152,12 +153,13 @@ def upload_to_database(records):
                     INSERT INTO cattle_prices
                     (country, region, livestock_class, weight_category,
                      price_per_kg_local, price_per_kg_usd, local_currency,
-                     data_source, timestamp)
+                     data_source, timestamp, pricing_unit)
                     VALUES ('BR', %s, %s, %s, %s, %s, 'BRL',
-                            'CEPEA/ESALQ', %s)
+                            'CEPEA/ESALQ', %s, %s)
                     ON CONFLICT DO NOTHING
                 """, (region, livestock_class, rec["weight_category"],
-                      rec["brl_per_kg"], rec["usd_per_kg"], rec["date"]))
+                      rec["brl_per_kg"], rec["usd_per_kg"], rec["date"],
+                      rec["pricing_unit"]))
 
                 if cur.rowcount > 0:
                     uploaded += 1
@@ -187,6 +189,9 @@ if __name__ == "__main__":
     all_records += scrape_indicator("boi-gordo", "Boi Gordo (Fed Cattle)", "450-550kg")
 
     # Bezerro (Calf)
-    all_records += scrape_indicator("bezerro", "Bezerro (Calf)", "200-280kg")
+    all_records += scrape_indicator(
+        "bezerro", "Bezerro (Calf)", "200-280kg",
+        divisor=NELORE_CALF_KG, pricing_unit="per_head"
+    )
 
     upload_to_database(all_records)
