@@ -9,6 +9,7 @@ import psycopg
 import requests
 from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
+from fx_rates import get_usd_rates
 
 # Map country codes to currency codes and names
 COUNTRY_MAP = {
@@ -18,15 +19,13 @@ COUNTRY_MAP = {
 }
 
 def get_fx_rates():
-    rates = {"NZD": 0.60, "PYG": 0.00013, "UYU": 0.024}
-    for currency in ["NZD", "PYG", "UYU"]:
-        try:
-            r = requests.get(f"https://open.er-api.com/v6/latest/{currency}", timeout=15)
-            data = r.json()
-            rates[currency] = data["rates"]["USD"]
-        except:
-            pass
-    return rates
+    usd_rates = get_usd_rates()
+    fallback = {"NZD": 0.60, "PYG": 0.00013, "UYU": 0.024}
+    result = {}
+    for currency, fb in fallback.items():
+        per_usd = usd_rates.get(currency, 0)
+        result[currency] = round(1.0 / per_usd, 6) if per_usd > 0 else fb
+    return result
 
 def scrape_nz_prices():
     url = "https://app.nlrsreports.mla.com.au/report/7"
@@ -135,18 +134,6 @@ def upload_to_db(all_records, fx_rates):
             country = r["country"]
             currency, fx = currency_map.get(country, ("USD", 1.0))
 
-            cur.execute("""
-                SELECT 1 FROM cattle_prices
-                WHERE country = %s
-                AND livestock_class = %s
-                AND timestamp = %s
-                AND data_source = %s
-            """, (country, r["livestock_class"], r["date"], f"{country}_LIVE"))
-
-            if cur.fetchone():
-                skipped += 1
-                continue
-
             price_usd = r.get("price_usd_per_kg")
             price_local = r.get("price_local")
 
@@ -159,9 +146,13 @@ def upload_to_db(all_records, fx_rates):
                 INSERT INTO cattle_prices (country, region, livestock_class, weight_category,
                     price_per_kg_local, price_per_kg_usd, local_currency, data_source, timestamp)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
             """, (country, r["region"], r["livestock_class"], "Standard",
                 price_local, price_usd, currency, f"{country}_LIVE", r["date"]))
-            uploaded += 1
+            if cur.rowcount > 0:
+                uploaded += 1
+            else:
+                skipped += 1
 
         conn.commit()
         print(f"NZ/PY/UY LIVE: {uploaded} uploaded, {skipped} skipped")

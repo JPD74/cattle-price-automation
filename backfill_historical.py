@@ -134,7 +134,7 @@ def main():
           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (
           datetime(year, 7, 1), country, region, livestock, weight,
-          usd_kg, usd_kg, "USD", f"{source} Historical"
+          usd_kg, usd_kg, currency, f"{source} Historical"
         ))
         count += 1
       except Exception as e:

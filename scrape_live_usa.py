@@ -175,16 +175,6 @@ def upload_to_database():
         skipped = 0
 
         for r in prices:
-            cur.execute("""
-                SELECT id FROM cattle_prices
-                WHERE country = %s AND timestamp::date = %s::date
-                AND livestock_class = %s AND region = %s
-            """, (r['country'], r['date'], r['livestock_class'], r['region']))
-
-            if cur.fetchone():
-                skipped += 1
-                continue
-
             usd_price = r['price_per_kg_local']
 
             cur.execute("""
@@ -193,14 +183,18 @@ def upload_to_database():
                  price_per_kg_local, price_per_kg_usd, local_currency,
                  data_source, timestamp)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
             """, (
                 r['country'], r['region'], r['livestock_class'],
                 r['weight_category'], r['price_per_kg_local'],
                 usd_price, r['local_currency'],
                 r['data_source'], r['date']
             ))
-            uploaded += 1
-            print(f"  {r['livestock_class']} ({r['region']}) | US${usd_price:.2f}/kg")
+            if cur.rowcount > 0:
+                uploaded += 1
+                print(f"  {r['livestock_class']} ({r['region']}) | US${usd_price:.2f}/kg")
+            else:
+                skipped += 1
 
         conn.commit()
         print(f"US LIVE: {uploaded} uploaded, {skipped} skipped")

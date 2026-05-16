@@ -11,6 +11,10 @@ import psycopg
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
+# Default entry weight for margin calculations.
+# Phase 2 will make this configurable per-farm via farm_profiles.default_buy_weight_kg.
+DEFAULT_BUY_WEIGHT_KG = 300.0
+
 
 def persist():
     conn = psycopg.connect(DATABASE_URL)
@@ -68,7 +72,7 @@ def persist():
         buy_price = float(buy_row[0])
         sell_price = float(sell_row[0])
 
-        buy_weight = 300.0  # approximate entry weight
+        buy_weight = DEFAULT_BUY_WEIGHT_KG
         sell_weight = buy_weight + weight_gain
 
         buy_cost = buy_price * buy_weight
@@ -112,6 +116,8 @@ def persist():
             'sell_class': sell_cls,
             'buy_price_usd_kg': round(buy_price, 4),
             'sell_price_usd_kg': round(sell_price, 4),
+            'buy_weight_kg': round(buy_weight, 1),
+            'sell_weight_kg': round(sell_weight, 1),
             'buy_cost_usd': round(buy_cost, 2),
             'sell_revenue_usd': round(sell_revenue, 2),
             'gm_per_head': round(gross_margin, 2),
@@ -136,16 +142,84 @@ def persist():
         signals_written += 1
 
     conn.commit()
-    print(f"Persisted {signals_written} trade signals for {today}")
+    print(f"Persisted {signals_written} stage_trade_margin signals for {today}")
+
+    # --- price_percentile signals ---
+    cur.execute("""
+        SELECT cp.country, m.canonical_class_id,
+               PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY cp.price_per_kg_usd) AS p25,
+               PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY cp.price_per_kg_usd) AS p50,
+               PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY cp.price_per_kg_usd) AS p75,
+               COUNT(*) AS data_points
+        FROM cattle_prices cp
+        JOIN livestock_class_mapping m
+          ON m.country = cp.country AND m.source_class = cp.livestock_class
+        WHERE cp.price_per_kg_usd IS NOT NULL AND cp.weight_category IS NOT NULL
+        GROUP BY cp.country, m.canonical_class_id
+        HAVING COUNT(*) >= 3
+    """)
+    bands_rows = cur.fetchall()
+
+    percentile_written = 0
+    for (country, class_id, p25, p50, p75, data_points) in bands_rows:
+        cur.execute("""
+            SELECT 1 FROM signals
+            WHERE country = %s AND signal_type = 'price_percentile'
+              AND canonical_class_id = %s AND calculation_date = %s
+        """, (country, class_id, today))
+        if cur.fetchone():
+            continue
+
+        cur.execute("""
+            SELECT cp.price_per_kg_usd
+            FROM cattle_prices cp
+            JOIN livestock_class_mapping m
+              ON m.country = cp.country AND m.source_class = cp.livestock_class
+            WHERE cp.country = %s AND m.canonical_class_id = %s
+              AND cp.price_per_kg_usd IS NOT NULL
+            ORDER BY cp.timestamp DESC LIMIT 1
+        """, (country, class_id))
+        latest_row = cur.fetchone()
+        if not latest_row:
+            continue
+
+        latest_price = float(latest_row[0])
+        p25, p50, p75 = float(p25), float(p50), float(p75)
+
+        if latest_price < p25:
+            label = 'cheap'
+        elif latest_price > p75:
+            label = 'expensive'
+        else:
+            label = 'fair'
+
+        detail = {
+            'p25': round(p25, 4),
+            'p50': round(p50, 4),
+            'p75': round(p75, 4),
+            'latest_price': round(latest_price, 4),
+            'data_points': int(data_points),
+        }
+
+        cur.execute("""
+            INSERT INTO signals (country, signal_type, canonical_class_id,
+                                 signal_value, signal_label, detail, calculation_date)
+            VALUES (%s, 'price_percentile', %s, %s, %s, %s, %s)
+        """, (country, class_id, round(latest_price, 4), label,
+              json.dumps(detail), today))
+        percentile_written += 1
+
+    conn.commit()
+    print(f"Persisted {percentile_written} price_percentile signals for {today}")
 
     # Summary
     cur.execute("""
-        SELECT country, signal_label, COUNT(*)
+        SELECT signal_type, COUNT(*)
         FROM signals WHERE calculation_date = %s
-        GROUP BY country, signal_label ORDER BY country
+        GROUP BY signal_type ORDER BY signal_type
     """, (today,))
     for row in cur.fetchall():
-        print(f"  {row[0]}: {row[1]} x{row[2]}")
+        print(f"  {row[0]}: {row[1]}")
 
     cur.close()
     conn.close()

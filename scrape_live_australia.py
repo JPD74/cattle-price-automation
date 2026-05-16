@@ -8,6 +8,7 @@ import os
 import psycopg
 import requests
 from datetime import datetime, timedelta
+from fx_rates import get_usd_rates
 
 INDICATORS = {
     0: {"class": "Eastern Young Cattle", "unit": "c/kg cwt"},
@@ -21,13 +22,9 @@ INDICATORS = {
 BASE_URL = "https://app.nlrsreports.mla.com.au"
 
 def get_fx_rate():
-    try:
-        r = requests.get("https://open.er-api.com/v6/latest/AUD", timeout=15)
-        data = r.json()
-        return data["rates"]["USD"]
-    except Exception as e:
-        print(f"FX rate error: {e}")
-        return 0.65
+    usd_rates = get_usd_rates()
+    aud_per_usd = usd_rates.get("AUD", 1.54)
+    return round(1.0 / aud_per_usd, 6) if aud_per_usd > 0 else 0.65
 
 def fetch_indicator(indicator_id, from_date, to_date):
     url = f"{BASE_URL}/report/5"
@@ -87,27 +84,18 @@ def upload_to_db(records):
 
         for r in records:
             cur.execute("""
-                SELECT 1 FROM cattle_prices
-                WHERE country = 'AU'
-                AND region = 'National'
-                AND livestock_class = %s
-                AND timestamp = %s
-                AND data_source = 'MLA_LIVE'
-            """, (r["livestock_class"], r["date"]))
-
-            if cur.fetchone():
-                skipped += 1
-                continue
-
-            cur.execute("""
                 INSERT INTO cattle_prices (country, region, livestock_class, weight_category,
                     price_per_kg_local, price_per_kg_usd, local_currency, data_source, timestamp)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
             """, (
                 "AU", "National", r["livestock_class"], r["weight_category"],
                 r["price_per_kg_local"], r["price_per_kg_usd"], "AUD", "MLA_LIVE", r["date"]
             ))
-            uploaded += 1
+            if cur.rowcount > 0:
+                uploaded += 1
+            else:
+                skipped += 1
 
         conn.commit()
         print(f"AUSTRALIA LIVE: {uploaded} uploaded, {skipped} skipped")

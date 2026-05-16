@@ -263,18 +263,18 @@ async function loadSignals() {
     allData.sort((a,b) => (b.roi_net_pct||b.roi_gross_pct) - (a.roi_net_pct||a.roi_gross_pct));
     let html = '';
     allData.forEach(s => {
-      const roi = s.roi_net_pct !== undefined ? s.roi_net_pct : s.roi_gross_pct;
+      const roi = s.roi_net_pct ?? s.roi_gross_pct ?? 0;
       const label = roi > 30 ? 'strong_buy' : roi > 15 ? 'buy' : roi > 0 ? 'hold' : roi > -10 ? 'watch' : 'avoid';
       html += `<div class="signal-card">
         <div class="country">${s.country} <span class="badge ${label}">${label.replace('_',' ')}</span></div>
         <div class="trade">${s.trade_name}</div>
         <div class="metrics">
-          <div class="metric"><div class="label">Gross Margin</div><div class="val ${s.gross_margin_usd>0?'pos':'neg'}">$${s.gross_margin_usd.toFixed(0)}/hd</div></div>
+          <div class="metric"><div class="label">Gross Margin</div><div class="val ${(s.gross_margin_usd||0)>0?'pos':'neg'}">$${(s.gross_margin_usd||0).toFixed(0)}/hd</div></div>
           <div class="metric"><div class="label">Net Margin</div><div class="val ${(s.net_margin_usd||0)>0?'pos':'neg'}">$${(s.net_margin_usd||0).toFixed(0)}/hd</div></div>
           <div class="metric"><div class="label">ROI (Net)</div><div class="val ${roi>0?'pos':'neg'}">${roi.toFixed(1)}%</div></div>
           <div class="metric"><div class="label">GM/AE/wk</div><div class="val">$${(s.gm_per_ae_week||0).toFixed(2)}</div></div>
           <div class="metric"><div class="label">Duration</div><div class="val">${s.duration_months}m</div></div>
-          <div class="metric"><div class="label">Capital</div><div class="val">$${s.buy_cost_usd.toFixed(0)}</div></div>
+          <div class="metric"><div class="label">Capital</div><div class="val">$${(s.buy_cost_usd||0).toFixed(0)}</div></div>
         </div></div>`;
     });
     document.getElementById('signals-grid').innerHTML = html || '<div class="loading">No signals available</div>';
